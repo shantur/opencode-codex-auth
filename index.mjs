@@ -1,15 +1,42 @@
 import { generatePKCE } from "@openauthjs/openauth/pkce"
 import { randomBytes, randomUUID } from "node:crypto"
+import { readFileSync } from "node:fs"
+import { dirname, resolve } from "node:path"
+import { fileURLToPath } from "node:url"
 
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 const AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize"
 const TOKEN_URL = "https://auth.openai.com/oauth/token"
 const REDIRECT_URI = "http://localhost:1455/auth/callback"
 const SCOPE = "openid profile email offline_access"
-const BASE_URL = "https://chatgpt.com/backend-api"
+const BASE_URL = "https://chatgpt.com/backend-api/codex"
+const ORIGINATOR = "codex_cli_rs"
+
+const __filename = fileURLToPath(import.meta.url)
+const __dirname = dirname(__filename)
+
+const PROMPT_PATH = resolve(__dirname, "prompt.md")
+const GPT5_PROMPT_PATH = resolve(__dirname, "gpt_5_codex_prompt.md")
+
+let DEFAULT_INSTRUCTIONS = "You are a coding agent running in the Codex CLI."
+try {
+  DEFAULT_INSTRUCTIONS = readFileSync(PROMPT_PATH, "utf8")
+} catch {}
+
+let GPT5_INSTRUCTIONS = DEFAULT_INSTRUCTIONS
+try {
+  GPT5_INSTRUCTIONS = readFileSync(GPT5_PROMPT_PATH, "utf8")
+} catch {}
+
+function getDefaultInstructionsForModel(model) {
+  if (typeof model === "string" && (model.startsWith("gpt-5") || model.indexOf("codex", 0) >= 0)) {
+    return GPT5_INSTRUCTIONS
+  }
+  return DEFAULT_INSTRUCTIONS
+}
 
 function createState() {
-  return randomBytes(16).toString("hex")
+  return randomBytes(32).toString("base64url")
 }
 
 function parseAuthorizationInput(input) {
@@ -49,36 +76,59 @@ function parseAuthorizationInput(input) {
   return { code: value }
 }
 
-function extractAccountId(token) {
+function parseJwtClaims(token) {
   if (!token) return undefined
   const parts = token.split(".")
   if (parts.length < 2) return undefined
   try {
-    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString())
-    return (
-      payload?.["https://api.openai.com/auth"]?.chatgpt_account_id ??
-      payload?.["https://chatgpt.com/account_id"] ??
-      payload?.account_id ??
-      payload?.sub
-    )
+    return JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8"))
+  } catch {
+    return undefined
+  }
+}
+
+function extractAccountIdFromClaims(claims) {
+  if (!claims || typeof claims !== "object") return undefined
+  const authClaims = claims?.["https://api.openai.com/auth"]
+  return (
+    authClaims?.chatgpt_account_id ??
+    authClaims?.account_id ??
+    claims?.["https://chatgpt.com/account_id"] ??
+    claims?.account_id ??
+    claims?.sub
+  )
+}
+
+function extractAccountId({ idToken, accessToken }) {
+  return (
+    extractAccountIdFromClaims(parseJwtClaims(idToken)) ??
+    extractAccountIdFromClaims(parseJwtClaims(accessToken))
+  )
+}
+
+function tryParseJson(value) {
+  if (typeof value !== "string") return undefined
+  try {
+    return JSON.parse(value)
   } catch {
     return undefined
   }
 }
 
 async function exchangeAuthorizationCode(code, verifier) {
+  const params = new URLSearchParams()
+  params.set("grant_type", "authorization_code")
+  params.set("code", code)
+  params.set("redirect_uri", REDIRECT_URI)
+  params.set("client_id", CLIENT_ID)
+  params.set("code_verifier", verifier)
+
   const response = await fetch(TOKEN_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
     },
-    body: new URLSearchParams({
-      grant_type: "authorization_code",
-      client_id: CLIENT_ID,
-      code,
-      code_verifier: verifier,
-      redirect_uri: REDIRECT_URI,
-    }),
+    body: params,
   })
 
   if (!response.ok) {
@@ -86,28 +136,33 @@ async function exchangeAuthorizationCode(code, verifier) {
   }
 
   const json = await response.json()
-  if (!json.refresh_token || !json.access_token || typeof json.expires_in !== "number") {
+  if (!json.id_token || !json.refresh_token || !json.access_token || typeof json.expires_in !== "number") {
     return { type: "failed" }
   }
 
   return {
     type: "success",
+    idToken: json.id_token,
     refresh: json.refresh_token,
     access: json.access_token,
     expires: Date.now() + json.expires_in * 1000,
+    accountId: extractAccountId({ idToken: json.id_token, accessToken: json.access_token }),
+    conversationId: randomUUID(),
   }
 }
 
 async function refreshAccessToken(refreshToken) {
+  if (!refreshToken) return undefined
   const response = await fetch(TOKEN_URL, {
     method: "POST",
     headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
+      "Content-Type": "application/json",
     },
-    body: new URLSearchParams({
+    body: JSON.stringify({
       grant_type: "refresh_token",
       refresh_token: refreshToken,
       client_id: CLIENT_ID,
+      scope: "openid profile email",
     }),
   })
 
@@ -116,7 +171,7 @@ async function refreshAccessToken(refreshToken) {
   }
 
   const json = await response.json()
-  if (!json.access_token || typeof json.expires_in !== "number") {
+  if (!json.id_token || !json.access_token || typeof json.expires_in !== "number") {
     return undefined
   }
 
@@ -124,6 +179,8 @@ async function refreshAccessToken(refreshToken) {
     access: json.access_token,
     refresh: json.refresh_token ?? refreshToken,
     expires: Date.now() + json.expires_in * 1000,
+    idToken: json.id_token,
+    accountId: extractAccountId({ idToken: json.id_token, accessToken: json.access_token }),
   }
 }
 
@@ -138,7 +195,22 @@ export async function OpenAIAuthPlugin({ client }) {
         const auth = await getAuth()
         if (auth?.type !== "oauth") return {}
 
-        let accountId = extractAccountId(auth.access)
+        let access = auth.access
+        let refresh = auth.refresh
+        let expires = auth.expires
+        let idToken = auth.idToken
+        let accountId = auth.accountId ?? extractAccountId({ idToken, accessToken: access })
+        let conversationId = auth.conversationId ?? randomUUID()
+
+        if (!auth.conversationId) {
+          await client.auth.set({
+            path: { id: "openai" },
+            body: {
+              ...auth,
+              conversationId,
+            },
+          })
+        }
         return {
           apiKey: "",
           baseURL: BASE_URL,
@@ -150,16 +222,22 @@ export async function OpenAIAuthPlugin({ client }) {
             const current = await getAuth()
             if (!current || current.type !== "oauth") return fetch(input, init)
 
-            let access = current.access
-            let refresh = current.refresh
-            let expires = current.expires
+            access = current.access
+            refresh = current.refresh
+            expires = current.expires
+            idToken = current.idToken ?? idToken
+            accountId =
+              current.accountId ?? accountId ?? extractAccountId({ idToken, accessToken: access })
+            conversationId = current.conversationId ?? conversationId ?? randomUUID()
 
-            if (!access || expires - Date.now() < 30_000) {
+            if (!access || typeof expires !== "number" || expires - Date.now() < 30_000) {
               const refreshed = await refreshAccessToken(refresh)
               if (!refreshed) return fetch(input, init)
               access = refreshed.access
               refresh = refreshed.refresh
               expires = refreshed.expires
+              idToken = refreshed.idToken ?? idToken
+              accountId = refreshed.accountId ?? accountId
               await client.auth.set({
                 path: { id: "openai" },
                 body: {
@@ -167,9 +245,11 @@ export async function OpenAIAuthPlugin({ client }) {
                   refresh,
                   access,
                   expires,
+                  idToken,
+                  accountId,
+                  conversationId,
                 },
               })
-              accountId = extractAccountId(access) ?? accountId
             }
 
             const headers = new Headers(init?.headers ?? {})
@@ -177,11 +257,45 @@ export async function OpenAIAuthPlugin({ client }) {
             headers.set("authorization", `Bearer ${access}`)
             if (accountId) headers.set("chatgpt-account-id", accountId)
             headers.set("OpenAI-Beta", "responses=experimental")
-            headers.set("originator", "codex_cli_rs")
-            headers.set("session_id", randomUUID())
+            headers.set("originator", ORIGINATOR)
+            headers.set("conversation_id", conversationId)
+            headers.set("session_id", conversationId)
+
+            const nextInit = { ...init, headers }
+            const contentType = headers.get("content-type")?.toLowerCase()
+
+            if (typeof nextInit.body === "string") {
+              const parsed = tryParseJson(nextInit.body)
+              if (parsed && typeof parsed === "object") {
+                if (Array.isArray(parsed.input)) {
+                  parsed.input = parsed.input.filter((item) => {
+                    if (!item || typeof item !== "object") return true
+                    return item.role !== "system"
+                  })
+                }
+                if (parsed.store !== false) parsed.store = false
+                if (!parsed.prompt_cache_key && conversationId)
+                  parsed.prompt_cache_key = conversationId
+                if (parsed.stream !== true) parsed.stream = true
+                parsed.instructions = getDefaultInstructionsForModel(parsed.model)
+                if ("max_output_tokens" in parsed) {
+                  delete parsed.max_output_tokens
+                }
+                if (parsed.text && typeof parsed.text === "object" && "max_output_tokens" in parsed.text) {
+                  delete parsed.text.max_output_tokens
+                  if (Object.keys(parsed.text).length === 0) {
+                    delete parsed.text
+                  }
+                }
+                nextInit.body = JSON.stringify(parsed)
+                if (!contentType || !contentType.includes("application/json")) {
+                  headers.set("content-type", "application/json")
+                }
+              }
+            }
+
             return fetch(input, {
-              ...init,
-              headers,
+              ...nextInit,
             })
           },
         }
@@ -203,6 +317,7 @@ export async function OpenAIAuthPlugin({ client }) {
             url.searchParams.set("state", state)
             url.searchParams.set("id_token_add_organizations", "true")
             url.searchParams.set("codex_cli_simplified_flow", "true")
+            url.searchParams.set("originator", ORIGINATOR)
 
             return {
               url: url.toString(),
@@ -228,4 +343,3 @@ export async function OpenAIAuthPlugin({ client }) {
     },
   }
 }
-
