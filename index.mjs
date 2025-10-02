@@ -1,6 +1,6 @@
 import { generatePKCE } from "@openauthjs/openauth/pkce"
 import { randomBytes, randomUUID } from "node:crypto"
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { dirname, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -273,7 +273,22 @@ export async function OpenAIAuthPlugin({ client }) {
                     return item.role !== "system"
                   })
                 }
-                if (parsed.store !== false) parsed.store = false
+                if (parsed.store === undefined) parsed.store = false
+                if (parsed.store === false && Array.isArray(parsed.input)) {
+                  for (const item of parsed.input) {
+                    if (item && typeof item === "object" && "id" in item) {
+                      delete item.id
+                    }
+                  }
+                }
+                if (process.env.CODEX_DEBUG_PLUGIN) {
+                  try {
+                    writeFileSync(
+                      resolve(__dirname, "last-request.json"),
+                      JSON.stringify(parsed, null, 2),
+                    )
+                  } catch {}
+                }
                 if (!parsed.prompt_cache_key && conversationId)
                   parsed.prompt_cache_key = conversationId
                 if (parsed.stream !== true) parsed.stream = true
@@ -294,9 +309,34 @@ export async function OpenAIAuthPlugin({ client }) {
               }
             }
 
-            return fetch(input, {
-              ...nextInit,
-            })
+             const response = await fetch(input, {
+               ...nextInit,
+             })
+
+             // Handle rate limit errors
+             if (response.status === 429) {
+               const errorText = await response.text()
+               try {
+                 const errorJson = JSON.parse(errorText)
+                 if (errorJson.error && errorJson.error.message) {
+                   // Extract retry information if available
+                   const message = errorJson.error.message
+                   if (message.includes('usage limit') || message.includes('rate limit')) {
+                     // Create a more detailed error message with retry information
+                     const error = new Error(message)
+                     error.retryAfter = errorJson.retry_after || null
+                     throw error
+                   }
+                 }
+               } catch (e) {
+                 // If parsing fails, just throw the raw error
+                 const error = new Error(`Rate limit exceeded: ${errorText}`)
+                 error.retryAfter = null
+                 throw error
+               }
+             }
+
+             return response
           },
         }
       },
